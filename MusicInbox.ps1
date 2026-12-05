@@ -1,54 +1,250 @@
 param(
     [switch]$Setup,
     [switch]$Once,
+    [switch]$ShowStatus,
     [string]$DataDir = (Join-Path $env:LOCALAPPDATA 'MusicInboxBridge')
 )
 $ErrorActionPreference = 'Stop'
 $configPath = Join-Path $DataDir 'settings.xml'
 $worker = Join-Path $DataDir 'MusicInbox.ps1'
 $iconPath = Join-Path $DataDir 'Uploader.ico'
-$powerShellExe = Join-Path $PSHOME 'powershell.exe'
+$powerShellExe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+$workerArgs = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $worker + '" -DataDir "' + $DataDir + '"'
+$lockPath = Join-Path $DataDir 'worker.lock'
+$statusRequest = Join-Path $DataDir 'show-status'
+$appName = 'Auto Apple Music Uploader'
 
-function Select-Folder($label, $suggestion) {
-    $answer = Read-Host "$label (press Enter for $suggestion)"
-    if (!$answer) { $answer = $suggestion }
-    $folder = Get-Item -LiteralPath ($answer.Trim('"'))
-    if (!$folder.PSIsContainer) { throw "Expected a folder: $answer" }
-    return $folder.FullName
+function Get-SettingsDefaults($previous, $profilePath, $musicPath) {
+    $icloud = @('iCloudDrive', 'iCloud Drive') | ForEach-Object { Join-Path $profilePath $_ } |
+        Where-Object { [IO.Directory]::Exists($_) } | Select-Object -First 1
+    $defaultInbox = if ($icloud) { Join-Path $icloud 'Music Inbox' }
+    $destination = if ($previous.Destination) { $previous.Destination } else {
+        @('Apple Music\Automatically Add to Apple Music',
+          'Apple Music\Media\Automatically Add to Apple Music',
+          'iTunes\iTunes Media\Automatically Add to Apple Music') |
+            ForEach-Object { Join-Path $musicPath $_ } |
+            Where-Object { [IO.Directory]::Exists($_) } | Select-Object -First 1
+    }
+    $ffmpeg = if ($previous.FFmpeg -and [IO.File]::Exists($previous.FFmpeg)) { $previous.FFmpeg } else {
+        (Get-Command ffmpeg.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    }
+    return @{
+        Inbox = if ($previous.Inbox) { $previous.Inbox } else { $defaultInbox }
+        CreateInbox = $defaultInbox
+        Destination = $destination
+        FFmpeg = $ffmpeg
+        StartAtSignIn = !$previous -or $previous.StartAtSignIn -ne $false
+    }
 }
 
-if ($Setup) {
-    $previous = if (Test-Path -LiteralPath $configPath) { Import-Clixml -LiteralPath $configPath }
-    $inboxDefault = if ($previous.Inbox) { $previous.Inbox } else { Join-Path $env:USERPROFILE 'iCloudDrive\Music Inbox' }
-    $destinationDefault = if ($previous.Destination) { $previous.Destination } else {
-        Join-Path ([Environment]::GetFolderPath('MyMusic')) 'iTunes\iTunes Media\Automatically Add to Apple Music'
-    }
-    $inbox = Select-Folder 'Folder where you save audio files' $inboxDefault
-    $destination = Select-Folder 'Apple Music auto-add folder' $destinationDefault
-    if ($inbox -eq $destination) { throw 'Choose two different folders.' }
-    $ffmpeg = Get-Command ffmpeg.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $ffmpegPath = if ($ffmpeg) { $ffmpeg.Source } else { $previous.FFmpeg }
-    if (!$ffmpegPath -or ![IO.File]::Exists($ffmpegPath)) {
-        throw 'Install FFmpeg and add its bin folder to PATH, then run Setup again.'
-    }
+function Save-Settings($settings, $startupFolder, $programsFolder) {
     [IO.Directory]::CreateDirectory($DataDir) | Out-Null
     if ($PSCommandPath -ne $worker) { Copy-Item -LiteralPath $PSCommandPath -Destination $worker -Force }
     $sourceIcon = Join-Path $PSScriptRoot 'Uploader.ico'
     if ($sourceIcon -ne $iconPath) { Copy-Item -LiteralPath $sourceIcon -Destination $iconPath -Force }
-    @{Inbox=$inbox; Destination=$destination; FFmpeg=$ffmpegPath} | Export-Clixml -LiteralPath $configPath
-    $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'Music Inbox Bridge.lnk'))
-    $link.TargetPath = $powerShellExe
-    $link.Arguments = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $worker + '"'
-    $link.IconLocation = "$iconPath,0"
-    $link.Save()
-    try {
-        $probe = [IO.File]::Open((Join-Path $DataDir 'worker.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
-        $probe.Dispose()
-        Start-Process -FilePath $powerShellExe -ArgumentList $link.Arguments -WindowStyle Hidden
-        Write-Host 'Installed. Look for the music note by the Windows clock.'
-    } catch [IO.IOException] {
-        Write-Host 'Updated. Sign out of Windows and back in to start the new version.'
+
+    $shell = New-Object -ComObject WScript.Shell
+    $startMenu = $shell.CreateShortcut((Join-Path $programsFolder "$appName.lnk"))
+    $startMenu.TargetPath = $powerShellExe
+    $startMenu.Arguments = "$workerArgs -ShowStatus"
+    $startMenu.IconLocation = "$iconPath,0"
+    $startMenu.Save()
+    $startupPath = Join-Path $startupFolder 'Music Inbox Bridge.lnk'
+    if ($settings.StartAtSignIn) {
+        $startup = $shell.CreateShortcut($startupPath)
+        $startup.TargetPath = $powerShellExe
+        $startup.Arguments = $workerArgs
+        $startup.IconLocation = "$iconPath,0"
+        $startup.Save()
+    } else {
+        [IO.File]::Delete($startupPath)
     }
+
+    $tempConfig = Join-Path $DataDir ("settings-" + [Guid]::NewGuid() + '.tmp')
+    try {
+        $settings | Export-Clixml -LiteralPath $tempConfig
+        if ([IO.File]::Exists($configPath)) {
+            [IO.File]::Replace($tempConfig, $configPath, [NullString]::Value)
+        } else {
+            [IO.File]::Move($tempConfig, $configPath)
+        }
+    } finally { [IO.File]::Delete($tempConfig) }
+}
+
+function New-AppWindow($title, $width, $height) {
+    $window = [Windows.Forms.Form]::new()
+    $window.Text = $title
+    $window.StartPosition = 'CenterScreen'
+    $window.AutoScaleMode = 'Font'
+    $window.Font = [Drawing.SystemFonts]::MessageBoxFont
+    $window.ClientSize = [Drawing.Size]::new($width,$height)
+    $window.FormBorderStyle = 'FixedDialog'
+    $window.MaximizeBox = $false
+    if ([IO.File]::Exists($iconPath)) {
+        $window.Icon = [Drawing.Icon]::new($iconPath)
+    }
+    return $window
+}
+
+function New-WindowLayout($window) {
+    $layout = [Windows.Forms.TableLayoutPanel]::new()
+    $layout.Dock = 'Fill'
+    $layout.Padding = [Windows.Forms.Padding]::new(16)
+    $layout.ColumnCount = 2
+    $layout.AutoScroll = $true
+    [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',100))
+    [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
+    $window.Controls.Add($layout)
+    return $layout
+}
+
+function Add-WideControl($layout, $control, $row) {
+    $layout.Controls.Add($control,0,$row)
+    $layout.SetColumnSpan($control,2)
+}
+
+function New-AppLabel($text) {
+    $label = [Windows.Forms.Label]::new()
+    $label.Text = $text
+    $label.AutoSize = $true
+    $label.Margin = [Windows.Forms.Padding]::new(3,7,3,4)
+    return $label
+}
+
+function New-AppButton($text) {
+    $button = [Windows.Forms.Button]::new()
+    $button.Text = $text
+    $button.AutoSize = $true
+    $button.Padding = [Windows.Forms.Padding]::new(6,2,6,2)
+    return $button
+}
+
+function Add-PathPicker($layout, $row, $labelText, $accessName, $path, [switch]$Executable) {
+    $label = New-AppLabel $labelText
+    Add-WideControl $layout $label $row
+    $box = [Windows.Forms.TextBox]::new()
+    $box.Text = $path
+    $box.Dock = 'Fill'
+    $box.AccessibleName = $accessName
+    $label.TabIndex = $row * 3
+    $box.TabIndex = $label.TabIndex + 1
+    $layout.Controls.Add($box,0,($row + 1))
+    $browse = New-AppButton 'Browse...'
+    $browse.TabIndex = $box.TabIndex + 1
+    $browse.AccessibleName = "Browse for $accessName"
+    $browse.Tag = @{ Box = $box; Executable = [bool]$Executable }
+    $browse.add_Click({
+        param($sender, $eventArgs)
+        $inputBox = $sender.Tag.Box
+        if ($sender.Tag.Executable) {
+            $dialog = [Windows.Forms.OpenFileDialog]::new()
+            $dialog.Title = 'Find ffmpeg.exe'
+            $dialog.Filter = 'FFmpeg (ffmpeg.exe)|ffmpeg.exe'
+            try {
+                if ($dialog.ShowDialog($sender.FindForm()) -eq 'OK') { $inputBox.Text = $dialog.FileName }
+            } finally { $dialog.Dispose() }
+        } else {
+            $dialog = [Windows.Forms.FolderBrowserDialog]::new()
+            $dialog.Description = "Choose the $($inputBox.AccessibleName)"
+            $dialog.SelectedPath = $inputBox.Text
+            $dialog.ShowNewFolderButton = $inputBox.AccessibleName -eq 'music inbox folder'
+            try {
+                if ($dialog.ShowDialog($sender.FindForm()) -eq 'OK') { $inputBox.Text = $dialog.SelectedPath }
+            } finally { $dialog.Dispose() }
+        }
+    })
+    $layout.Controls.Add($browse,1,($row + 1))
+    return $box
+}
+
+function Get-ValidatedSettings($inbox, $destination, $ffmpeg, $defaultInbox, $startAtSignIn) {
+    $inbox = $inbox.Trim().Trim('"')
+    $destination = $destination.Trim().Trim('"')
+    $ffmpeg = $ffmpeg.Trim().Trim('"')
+    $createInbox = $inbox -and $inbox -eq $defaultInbox -and [IO.Directory]::Exists((Split-Path $inbox -Parent))
+    if (![IO.Directory]::Exists($inbox) -and !$createInbox) { throw 'Choose the iCloud Drive folder where you save songs.' }
+    if (![IO.Directory]::Exists($destination)) { throw 'Choose the existing Automatically Add to Apple Music folder. Open Apple Music first if you just installed it.' }
+    if (![IO.File]::Exists($ffmpeg) -or [IO.Path]::GetFileName($ffmpeg) -ne 'ffmpeg.exe') { throw 'Choose ffmpeg.exe. The README has a download link if you need it.' }
+    $destination = (Get-Item -LiteralPath $destination).FullName
+    $inbox = [IO.Path]::GetFullPath($inbox)
+    if ($inbox.TrimEnd('\') -eq $destination.TrimEnd('\')) { throw 'Choose different folders for your inbox and Apple Music.' }
+    if ($createInbox) { [void][IO.Directory]::CreateDirectory($inbox) }
+    return @{Inbox=$inbox; Destination=$destination; FFmpeg=(Get-Item -LiteralPath $ffmpeg).FullName; StartAtSignIn=$startAtSignIn}
+}
+
+function Show-SettingsWindow($owner) {
+    $previous = if ([IO.File]::Exists($configPath)) { Import-Clixml -LiteralPath $configPath }
+    $defaults = Get-SettingsDefaults $previous $env:USERPROFILE ([Environment]::GetFolderPath('MyMusic'))
+    $height = if ($defaults.FFmpeg) { 295 } else { 365 }
+    $form = New-AppWindow "$appName - Settings" 620 $height
+    try {
+        $layout = New-WindowLayout $form
+        $inboxBox = Add-PathPicker $layout 0 '&Music inbox folder' 'music inbox folder' $defaults.Inbox
+        $inboxHelp = if ($defaults.CreateInbox) {
+            'Save songs from your iPhone here. Setup creates the suggested Music Inbox if needed.'
+        } else {
+            'Choose the folder you save songs to. Set up iCloud Drive first if it is missing.'
+        }
+        Add-WideControl $layout (New-AppLabel $inboxHelp) 2
+        $destinationBox = Add-PathPicker $layout 3 '&Apple Music auto-add folder' 'Apple Music auto-add folder' $defaults.Destination
+        Add-WideControl $layout (New-AppLabel 'Choose the existing Automatically Add to Apple Music folder.') 5
+        if (!$defaults.FFmpeg) {
+            $ffmpegBox = Add-PathPicker $layout 6 '&FFmpeg file' 'FFmpeg file' ''
+            Add-WideControl $layout (New-AppLabel 'Choose ffmpeg.exe so the uploader can spot duplicate audio.') 8
+        }
+
+        $start = [Windows.Forms.CheckBox]::new()
+        $start.Text = 'Start when I sign &in'
+        $start.AutoSize = $true
+        $start.Checked = $defaults.StartAtSignIn
+        $start.TabIndex = 27
+        Add-WideControl $layout $start 9
+
+        $actions = [Windows.Forms.FlowLayoutPanel]::new()
+        $actions.AutoSize = $true
+        $actions.TabIndex = 28
+        $saveText = if ($owner) { '&Save settings' } else { '&Save and start' }
+        $save = New-AppButton $saveText
+        $cancel = New-AppButton 'Cancel'
+        $cancel.DialogResult = 'Cancel'
+        $actions.Controls.Add($save)
+        $actions.Controls.Add($cancel)
+        Add-WideControl $layout $actions 10
+        $form.AcceptButton = $save
+        $form.CancelButton = $cancel
+        $save.add_Click({
+            try {
+                $ffmpegPath = if ($ffmpegBox) { $ffmpegBox.Text } else { $defaults.FFmpeg }
+                $settings = Get-ValidatedSettings $inboxBox.Text $destinationBox.Text $ffmpegPath $defaults.CreateInbox $start.Checked
+                Save-Settings $settings ([Environment]::GetFolderPath('Startup')) ([Environment]::GetFolderPath('Programs'))
+                $form.DialogResult = 'OK'
+            } catch {
+                [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'Check your settings','OK','Warning')
+            }
+        })
+        $form.ActiveControl = $inboxBox
+        if ($owner) { return $form.ShowDialog($owner) -eq 'OK' }
+        return $form.ShowDialog() -eq 'OK'
+    } finally { $form.Dispose() }
+}
+
+if ($Setup -or !$Once) {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    [Windows.Forms.Application]::EnableVisualStyles()
+}
+
+if ($Setup) {
+    if (!(Show-SettingsWindow)) { return }
+    try {
+        $probe = [IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
+    } catch [IO.IOException] {
+        [void][Windows.Forms.MessageBox]::Show(
+            'Settings saved. To load this update, quit the uploader from the music note by the clock, then open it from the Start menu.',
+            $appName,'OK','Information')
+        return
+    }
+    $probe.Dispose()
+    Start-Process -FilePath $powerShellExe -ArgumentList "$workerArgs -ShowStatus" -WindowStyle Hidden
     return
 }
 
@@ -59,7 +255,7 @@ $scanLoop = {
     $history = [IO.Directory]::CreateDirectory((Join-Path $DataDir 'history')).FullName
     $logPath = Join-Path $DataDir 'activity.log'
     $indexPath = Join-Path $DataDir 'audio-index.xml'
-    $audioExtensions = @('.mp3', '.m4a', '.wav', '.aac', '.aif', '.aiff', '.aifc', '.alac', '.flac', '.ogg', '.opus', '.wma')
+    $audioExtensions = @('.mp3', '.m4a', '.alac', '.wav', '.aif', '.aiff')
     function Log($message) {
         if ([IO.File]::Exists($logPath) -and (Get-Item -LiteralPath $logPath).Length -gt 1MB) {
             Copy-Item -LiteralPath $logPath -Destination "$logPath.old" -Force
@@ -72,7 +268,7 @@ $scanLoop = {
     if ([IO.File]::Exists($indexPath)) {
         try { $audioIndex = Import-Clixml -LiteralPath $indexPath } catch { Log 'Rebuilding the audio index.' }
     }
-    $scan = @{ Library = $null; IndexChanged = $false }
+    $scan = @{ Library = $null; IndexChanged = $false; Configuration = $null }
 
     function Get-FileStamp($file) {
         return "$($file.Length)/$($file.LastWriteTimeUtc.Ticks)/$($file.CreationTimeUtc.Ticks)"
@@ -83,7 +279,7 @@ $scanLoop = {
         $start = [Diagnostics.ProcessStartInfo]::new()
         # The metadata-free WAV header includes the sample rate and channel layout.
         $start.FileName = $ffmpeg
-        $start.Arguments = '-hide_banner -nostdin -loglevel error -protocol_whitelist file,pipe -i "' +
+        $start.Arguments = '-hide_banner -nostdin -loglevel error -xerror -protocol_whitelist file,pipe -format_whitelist mp3,mov,wav,aiff -i "' +
             $path + '" -map 0:a:0 -map_metadata -1 -map_chapters -1 -bitexact -c:a pcm_s32le -f wav pipe:1'
         $start.UseShellExecute = $false
         $start.CreateNoWindow = $true
@@ -94,13 +290,15 @@ $scanLoop = {
             $errors = $process.StandardError.ReadToEndAsync()
             $digest = (Get-FileHash -InputStream $process.StandardOutput.BaseStream -Algorithm SHA256).Hash
             $process.WaitForExit()
-            if ($process.ExitCode -ne 0) { throw "FFmpeg could not read the audio: $($errors.GetAwaiter().GetResult().Trim())" }
+            [void]$errors.GetAwaiter().GetResult()
+            if ($process.ExitCode -ne 0) { throw [IO.InvalidDataException]::new('Could not read the audio.') }
             return $digest
         } finally { $process.Dispose() }
     }
 
     function Find-LibraryMatch($config, $audioHash) {
         if ($null -eq $scan.Library) {
+            $state.Status = 'Checking for duplicate songs'
             $media = Join-Path (Split-Path $config.Destination -Parent) 'Music'
             $scan.Library = @(
                 if ([IO.Directory]::Exists($media)) { Get-ChildItem -LiteralPath $media -File -Recurse }
@@ -116,21 +314,28 @@ $scanLoop = {
                 }
             }
         }
+        # Check fingerprints we already have before reading any more library audio.
+        $unindexed = [Collections.Generic.List[IO.FileInfo]]::new()
         foreach ($file in $scan.Library) {
             $stamp = Get-FileStamp $file
             $entry = $audioIndex[$file.FullName]
             if (!$entry -or $entry.Stamp -ne $stamp) {
-                try {
-                    $entry = @{ Stamp = $stamp; AudioHash = (Get-AudioFingerprint $config.FFmpeg $file.FullName) }
-                } catch {
-                    if ([IO.File]::Exists($file.FullName)) { Log "Could not compare library file $($file.Name): $_" }
-                    continue
-                }
-                $audioIndex[$file.FullName] = $entry
-                $scan.IndexChanged = $true
+                $unindexed.Add($file)
+            } elseif ($entry.AudioHash -eq $audioHash) {
+                return $true
             }
-            if ($entry.AudioHash -eq $audioHash) { return $true }
+        }
+        foreach ($file in $unindexed) {
             if ($state.Stop) { throw 'Scan interrupted.' }
+            $stamp = Get-FileStamp $file
+            $libraryHash = $null
+            try { $libraryHash = Get-AudioFingerprint $config.FFmpeg $file.FullName } catch [IO.InvalidDataException] {
+                if (![IO.File]::Exists($file.FullName)) { continue }
+                Log "Skipped unreadable library file: $($file.Name)"
+            }
+            $audioIndex[$file.FullName] = @{ Stamp = $stamp; AudioHash = $libraryHash }
+            $scan.IndexChanged = $true
+            if ($libraryHash -eq $audioHash) { return $true }
         }
         return $false
     }
@@ -151,7 +356,11 @@ $scanLoop = {
                 $cache[$song.FullName] = $stamp
                 return
             }
-            $audioHash = Get-AudioFingerprint $config.FFmpeg $song.FullName
+            try { $audioHash = Get-AudioFingerprint $config.FFmpeg $song.FullName } catch [IO.InvalidDataException] {
+                $cache[$song.FullName] = $stamp
+                Log "Skipped unreadable inbox file: $($song.Name)"
+                return
+            }
             $audioReceipt = Join-Path $history "audio-$audioHash"
             $previousSource = if ([IO.File]::Exists($audioReceipt)) { [IO.File]::ReadAllText($audioReceipt) }
             if (($previousSource -and $previousSource -ne $hash) -or (Find-LibraryMatch $config $audioHash)) {
@@ -171,7 +380,11 @@ $scanLoop = {
             }
             $target = Join-Path $config.Destination $song.Name
             if ([IO.File]::Exists($target)) {
-                try { $targetHash = Get-AudioFingerprint $config.FFmpeg $target } catch {
+                # An unreadable file with the same name should not block a good import.
+                $targetHash = $null
+                try { $targetHash = Get-AudioFingerprint $config.FFmpeg $target } catch [IO.InvalidDataException] {
+                    $targetHash = $null
+                } catch {
                     if ([IO.File]::Exists($target)) { throw }
                 }
                 if ($targetHash -eq $audioHash) {
@@ -191,14 +404,19 @@ $scanLoop = {
     }
     do {
         $state.Status = 'Checking for audio files'
-        $status = 'Running'
+        $status = 'Up to date'
         try {
             $config = Import-Clixml -LiteralPath $configPath
             $state.Inbox = $config.Inbox
             if (!(Test-Path -LiteralPath $config.Destination -PathType Container)) { throw 'Apple Music folder unavailable' }
             if (!$config.FFmpeg -or ![IO.File]::Exists($config.FFmpeg)) {
                 $config.FFmpeg = (Get-Command ffmpeg.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-                if (!$config.FFmpeg) { throw 'FFmpeg was not found. Add its bin folder to PATH and restart the bridge.' }
+                if (!$config.FFmpeg) { throw 'FFmpeg was not found. Open Settings and choose ffmpeg.exe.' }
+            }
+            $configuration = "$($config.Inbox)|$($config.Destination)|$($config.FFmpeg)"
+            if ($scan.Configuration -ne $configuration) {
+                $cache.Clear()
+                $scan.Configuration = $configuration
             }
             $scan.Library = $null
             $songs = Get-ChildItem -LiteralPath $config.Inbox -File | Where-Object { $_.Extension -in $audioExtensions }
@@ -223,7 +441,14 @@ $scanLoop = {
     } while (!$Once -and !$state.Stop)
 }
 
-$lock = [IO.File]::Open((Join-Path $DataDir 'worker.lock'), 'OpenOrCreate','ReadWrite','None')
+try {
+    $lock = [IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
+} catch [IO.IOException] {
+    if (!$ShowStatus -or ![IO.Directory]::Exists($DataDir)) { throw }
+    # The existing tray process owns the status window.
+    [IO.File]::WriteAllText($statusRequest,'')
+    return
+}
 try {
     $state = [hashtable]::Synchronized(@{
         Status = 'Starting'
@@ -237,28 +462,80 @@ try {
         return
     }
 
-    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-    $name = 'Auto Apple Music Uploader'
     $logPath = Join-Path $DataDir 'activity.log'
     $state.Wake = [Threading.AutoResetEvent]::new($false)
     $background = [PowerShell]::Create()
     $app = [Windows.Forms.ApplicationContext]::new()
     $menu = [Windows.Forms.ContextMenuStrip]::new()
     $tray = [Windows.Forms.NotifyIcon]::new()
+    $statusWindow = New-AppWindow $appName 540 245
     try {
         $icon = [Drawing.Icon]::new((Join-Path $PSScriptRoot 'Uploader.ico'))
         $tray.Icon = $icon
-        $tray.Text = "$name - Starting"
+        $tray.Text = "$appName - Starting"
         $tray.ContextMenuStrip = $menu
-        $statusItem = $menu.Items.Add('Starting')
+        $layout = New-WindowLayout $statusWindow
+        $statusLabel = New-AppLabel 'Starting'
+        $checkLabel = New-AppLabel 'Last checked: Waiting for first scan'
+        $songLabel = New-AppLabel 'Last sent to Apple Music: None this session'
+        $songLabel.MaximumSize = [Drawing.Size]::new(480,0)
+        Add-WideControl $layout $statusLabel 0
+        Add-WideControl $layout $checkLabel 1
+        Add-WideControl $layout $songLabel 2
+        Add-WideControl $layout (New-AppLabel 'Save a new song to your inbox to try it. Open Apple Music on this PC to finish the import.') 3
+        $layout.GetControlFromPosition(0,3).MaximumSize = [Drawing.Size]::new(480,0)
+
+        $statusActions = [Windows.Forms.FlowLayoutPanel]::new()
+        $statusActions.AutoSize = $true
+        $openInbox = New-AppButton '&Open inbox'
+        $scanNow = New-AppButton 'Scan &now'
+        $settingsButton = New-AppButton '&Settings'
+        $closeStatus = New-AppButton 'Close'
+        foreach ($button in @($openInbox,$scanNow,$settingsButton,$closeStatus)) { $statusActions.Controls.Add($button) }
+        Add-WideControl $layout $statusActions 4
+        $statusWindow.CancelButton = $closeStatus
+        $closeStatus.add_Click({ $statusWindow.Hide() })
+        $statusWindow.add_FormClosing({
+            param($sender,$eventArgs)
+            if ($eventArgs.CloseReason -eq 'UserClosing') {
+                $eventArgs.Cancel = $true
+                $sender.Hide()
+            }
+        })
+
+        $showWindow = {
+            if (!$statusWindow.Visible) { $statusWindow.Show() }
+            $statusWindow.WindowState = 'Normal'
+            [void]$statusWindow.Activate()
+        }
+        $openFolder = {
+            if ([IO.Directory]::Exists($state.Inbox)) {
+                Start-Process -FilePath explorer.exe -ArgumentList ('"' + $state.Inbox + '"')
+            }
+        }
+        $editSettings = {
+            if (Show-SettingsWindow $statusWindow) { [void]$state.Wake.Set() }
+        }
+        $openInbox.add_Click($openFolder)
+        $scanNow.add_Click({ [void]$state.Wake.Set() })
+        $settingsButton.add_Click($editSettings)
+        $tray.add_MouseClick({
+            param($sender,$eventArgs)
+            if ($eventArgs.Button -eq 'Left') { & $showWindow }
+        })
+
+        $viewItem = $menu.Items.Add('Open uploader')
+        $viewItem.add_Click($showWindow)
         $checkItem = $menu.Items.Add('Last checked: Waiting for first scan')
         $songItem = $menu.Items.Add('Last sent: None this session')
-        foreach ($item in @($statusItem, $checkItem, $songItem)) { $item.Enabled = $false }
+        foreach ($item in @($checkItem,$songItem)) { $item.Enabled = $false }
         [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
         $scanItem = $menu.Items.Add('Scan now')
         $scanItem.add_Click({ [void]$state.Wake.Set() })
         $inboxItem = $menu.Items.Add('Open inbox folder')
-        $inboxItem.add_Click({ Start-Process -FilePath explorer.exe -ArgumentList ('"' + $state.Inbox + '"') })
+        $inboxItem.add_Click($openFolder)
+        $settingsItem = $menu.Items.Add('Settings')
+        $settingsItem.add_Click({ & $showWindow; & $editSettings })
         $logItem = $menu.Items.Add('Open activity log')
         $logItem.add_Click({ Start-Process -FilePath notepad.exe -ArgumentList ('"' + $logPath + '"') })
         [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
@@ -275,15 +552,27 @@ try {
         $timer.Interval = 1000
         $timer.add_Tick({
             $status = if ($task.IsCompleted) { 'Stopped' } else { $state.Status }
-            $statusItem.Text = $status
-            $tray.Text = "$name - $status"
+            $tray.Text = "$appName - $status"
+            if ([IO.File]::Exists($statusRequest)) {
+                [IO.File]::Delete($statusRequest)
+                & $showWindow
+            }
+            if ($statusWindow.Visible) {
+                $statusLabel.Text = $status
+                $checkLabel.Text = "Last checked: $($state.LastCheck)"
+                $songLabel.Text = "Last sent to Apple Music: $($state.LastSong)"
+                $scanNow.Enabled = !$task.IsCompleted
+                $openInbox.Enabled = [IO.Directory]::Exists($state.Inbox)
+            }
         })
         $task = $background.AddScript($scanLoop.ToString()).AddArgument($DataDir).AddArgument($false).AddArgument($state).BeginInvoke()
         $tray.Visible = $true
         $timer.Start()
+        if ($ShowStatus) { & $showWindow }
         [Windows.Forms.Application]::Run($app)
     } finally {
         if ($timer) { $timer.Dispose() }
+        $statusWindow.Dispose()
         $tray.Dispose()
         $menu.Dispose()
         $app.Dispose()
