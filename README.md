@@ -7,8 +7,7 @@ I wanted to save a song on my iPhone and play it in Apple Music without importin
 1. Open **iCloud for Windows** and turn on iCloud Drive. Check that **iCloud Drive** appears in File Explorer. Open **Apple Music** on the PC at least once.
 2. On this GitHub page, choose **Code → Download ZIP**. In File Explorer, right-click the ZIP and choose **Extract All**. In the extracted folder, double-click `Setup.cmd`.
 3. In the setup window, check both folders. **Music inbox folder** is where you save songs from your iPhone. Setup can create the suggested `Music Inbox` in iCloud Drive. **Apple Music auto-add folder** is an existing folder named `Automatically Add to Apple Music`. Use **Browse** if either suggestion needs changing. You can find the media folder location under **Apple Music → Settings → Files**. [Apple Music Files settings](https://support.apple.com/guide/music-windows/mus0f5accea/windows)
-4. If setup asks for **FFmpeg**, download a Windows build, extract it, and use **Browse** to select `ffmpeg.exe` inside the `bin` folder. Keep that folder somewhere on your PC so the uploader can keep using it. FFmpeg lets the uploader compare audio to spot duplicates. [FFmpeg downloads](https://ffmpeg.org/download.html)
-5. Leave **Start when I sign in** checked if you want the uploader to run after a restart. Choose **Save and start**.
+4. Leave **Start when I sign in** checked if you want the uploader to run after a restart. Choose **Save and start**. You can leave **FFmpeg (optional)** blank.
 
 ## Try one song
 
@@ -20,7 +19,9 @@ The uploader accepts MP3, unprotected AAC in M4A, ALAC in M4A or `.alac`, WAV, a
 
 If the uploader is running and the PC goes to sleep, it’ll pick up queued songs after the PC wakes. The original stays in iCloud Drive.
 
-The uploader checks the local Music folder and import queue for matching audio, even when filenames or tags differ. The first check can take a few minutes for a large collection. Later checks reuse fingerprints for unchanged files. Cloud-only tracks and files elsewhere are outside this check.
+The uploader checks the local Music folder and import queue for exact copies, including renamed files. Cloud-only tracks and files elsewhere are outside this check.
+
+If you want it to catch copies with edited tags or artwork, add **FFmpeg** in **Settings**. Download and extract a Windows build, then browse to `ffmpeg.exe` in its `bin` folder. Setup can also find it on PATH. The first audio check can take a few minutes for a large library. Later checks reuse fingerprints for unchanged files. [FFmpeg downloads](https://ffmpeg.org/download.html)
 
 ## Is it running?
 

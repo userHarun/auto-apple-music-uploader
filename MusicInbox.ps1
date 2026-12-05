@@ -25,7 +25,9 @@ function Get-SettingsDefaults($previous, $profilePath, $musicPath) {
             ForEach-Object { Join-Path $musicPath $_ } |
             Where-Object { [IO.Directory]::Exists($_) } | Select-Object -First 1
     }
-    $ffmpeg = if ($previous.FFmpeg -and [IO.File]::Exists($previous.FFmpeg)) { $previous.FFmpeg } else {
+    $ffmpeg = if ($previous -and $previous.ContainsKey('FFmpeg')) {
+        if ($previous.FFmpeg -and [IO.File]::Exists($previous.FFmpeg)) { $previous.FFmpeg }
+    } else {
         (Get-Command ffmpeg.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     }
     return @{
@@ -160,23 +162,25 @@ function Add-PathPicker($layout, $row, $labelText, $accessName, $path, [switch]$
 function Get-ValidatedSettings($inbox, $destination, $ffmpeg, $defaultInbox, $startAtSignIn) {
     $inbox = $inbox.Trim().Trim('"')
     $destination = $destination.Trim().Trim('"')
-    $ffmpeg = $ffmpeg.Trim().Trim('"')
+    $ffmpeg = ([string]$ffmpeg).Trim().Trim('"')
     $createInbox = $inbox -and $inbox -eq $defaultInbox -and [IO.Directory]::Exists((Split-Path $inbox -Parent))
     if (![IO.Directory]::Exists($inbox) -and !$createInbox) { throw 'Choose the iCloud Drive folder where you save songs.' }
     if (![IO.Directory]::Exists($destination)) { throw 'Choose the existing Automatically Add to Apple Music folder. Open Apple Music first if you just installed it.' }
-    if (![IO.File]::Exists($ffmpeg) -or [IO.Path]::GetFileName($ffmpeg) -ne 'ffmpeg.exe') { throw 'Choose ffmpeg.exe. The README has a download link if you need it.' }
+    if ($ffmpeg -and (![IO.File]::Exists($ffmpeg) -or [IO.Path]::GetFileName($ffmpeg) -ne 'ffmpeg.exe')) {
+        throw 'Choose an existing ffmpeg.exe or leave that field blank.'
+    }
     $destination = (Get-Item -LiteralPath $destination).FullName
     $inbox = [IO.Path]::GetFullPath($inbox)
     if ($inbox.TrimEnd('\') -eq $destination.TrimEnd('\')) { throw 'Choose different folders for your inbox and Apple Music.' }
     if ($createInbox) { [void][IO.Directory]::CreateDirectory($inbox) }
-    return @{Inbox=$inbox; Destination=$destination; FFmpeg=(Get-Item -LiteralPath $ffmpeg).FullName; StartAtSignIn=$startAtSignIn}
+    $ffmpegPath = if ($ffmpeg) { (Get-Item -LiteralPath $ffmpeg).FullName } else { '' }
+    return @{Inbox=$inbox; Destination=$destination; FFmpeg=$ffmpegPath; StartAtSignIn=$startAtSignIn}
 }
 
 function Show-SettingsWindow($owner) {
     $previous = if ([IO.File]::Exists($configPath)) { Import-Clixml -LiteralPath $configPath }
     $defaults = Get-SettingsDefaults $previous $env:USERPROFILE ([Environment]::GetFolderPath('MyMusic'))
-    $height = if ($defaults.FFmpeg) { 295 } else { 365 }
-    $form = New-AppWindow "$appName - Settings" 620 $height
+    $form = New-AppWindow "$appName - Settings" 620 365
     try {
         $layout = New-WindowLayout $form
         $inboxBox = Add-PathPicker $layout 0 '&Music inbox folder' 'music inbox folder' $defaults.Inbox
@@ -188,10 +192,8 @@ function Show-SettingsWindow($owner) {
         Add-WideControl $layout (New-AppLabel $inboxHelp) 2
         $destinationBox = Add-PathPicker $layout 3 '&Apple Music auto-add folder' 'Apple Music auto-add folder' $defaults.Destination
         Add-WideControl $layout (New-AppLabel 'Choose the existing Automatically Add to Apple Music folder.') 5
-        if (!$defaults.FFmpeg) {
-            $ffmpegBox = Add-PathPicker $layout 6 '&FFmpeg file' 'FFmpeg file' ''
-            Add-WideControl $layout (New-AppLabel 'Choose ffmpeg.exe so the uploader can spot duplicate audio.') 8
-        }
+        $ffmpegBox = Add-PathPicker $layout 6 '&FFmpeg (optional)' 'FFmpeg file (optional)' $defaults.FFmpeg -Executable
+        Add-WideControl $layout (New-AppLabel 'Leave blank for exact-file checks. Add FFmpeg to catch duplicates with edited tags.') 8
 
         $start = [Windows.Forms.CheckBox]::new()
         $start.Text = 'Start when I sign &in'
@@ -214,8 +216,7 @@ function Show-SettingsWindow($owner) {
         $form.CancelButton = $cancel
         $save.add_Click({
             try {
-                $ffmpegPath = if ($ffmpegBox) { $ffmpegBox.Text } else { $defaults.FFmpeg }
-                $settings = Get-ValidatedSettings $inboxBox.Text $destinationBox.Text $ffmpegPath $defaults.CreateInbox $start.Checked
+                $settings = Get-ValidatedSettings $inboxBox.Text $destinationBox.Text $ffmpegBox.Text $defaults.CreateInbox $start.Checked
                 Save-Settings $settings ([Environment]::GetFolderPath('Startup')) ([Environment]::GetFolderPath('Programs'))
                 $form.DialogResult = 'OK'
             } catch {
@@ -296,7 +297,7 @@ $scanLoop = {
         } finally { $process.Dispose() }
     }
 
-    function Find-LibraryMatch($config, $audioHash) {
+    function Find-LibraryMatch($config, $length, $hash, $audioHash) {
         if ($null -eq $scan.Library) {
             $state.Status = 'Checking for duplicate songs'
             $media = Join-Path (Split-Path $config.Destination -Parent) 'Music'
@@ -305,14 +306,28 @@ $scanLoop = {
                 Get-ChildItem -LiteralPath $config.Destination -File
             ) | Where-Object { $_.Extension -in $audioExtensions }
             if (!$scan.Library) { $scan.Library = @() }
-            $present = @{}
-            foreach ($file in $scan.Library) { $present[$file.FullName] = $true }
-            foreach ($path in @($audioIndex.Keys)) {
-                if (!$present.ContainsKey($path)) {
-                    $audioIndex.Remove($path)
-                    $scan.IndexChanged = $true
+            if ($audioHash) {
+                $present = @{}
+                foreach ($file in $scan.Library) { $present[$file.FullName] = $true }
+                foreach ($path in @($audioIndex.Keys)) {
+                    if (!$present.ContainsKey($path)) {
+                        $audioIndex.Remove($path)
+                        $scan.IndexChanged = $true
+                    }
                 }
             }
+        }
+        if (!$audioHash) {
+            foreach ($file in $scan.Library) {
+                if ($state.Stop) { throw 'Scan interrupted.' }
+                if ($file.Length -ne $length) { continue }
+                try {
+                    if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -eq $hash) { return $true }
+                } catch {
+                    if ([IO.File]::Exists($file.FullName)) { throw }
+                }
+            }
+            return $false
         }
         # Check fingerprints we already have before reading any more library audio.
         $unindexed = [Collections.Generic.List[IO.FileInfo]]::new()
@@ -356,14 +371,20 @@ $scanLoop = {
                 $cache[$song.FullName] = $stamp
                 return
             }
-            try { $audioHash = Get-AudioFingerprint $config.FFmpeg $song.FullName } catch [IO.InvalidDataException] {
-                $cache[$song.FullName] = $stamp
-                Log "Skipped unreadable inbox file: $($song.Name)"
-                return
+            $audioHash = $null
+            if ($config.FFmpeg) {
+                try { $audioHash = Get-AudioFingerprint $config.FFmpeg $song.FullName } catch [IO.InvalidDataException] {
+                    $cache[$song.FullName] = $stamp
+                    Log "Skipped unreadable inbox file: $($song.Name)"
+                    return
+                } catch [ComponentModel.Win32Exception] {
+                    $config.FFmpeg = $null
+                    Log 'Could not start FFmpeg. Using exact-file duplicate checks.'
+                }
             }
-            $audioReceipt = Join-Path $history "audio-$audioHash"
-            $previousSource = if ([IO.File]::Exists($audioReceipt)) { [IO.File]::ReadAllText($audioReceipt) }
-            if (($previousSource -and $previousSource -ne $hash) -or (Find-LibraryMatch $config $audioHash)) {
+            $audioReceipt = if ($audioHash) { Join-Path $history "audio-$audioHash" }
+            $previousSource = if ($audioReceipt -and [IO.File]::Exists($audioReceipt)) { [IO.File]::ReadAllText($audioReceipt) }
+            if (($previousSource -and $previousSource -ne $hash) -or (Find-LibraryMatch $config $song.Length $hash $audioHash)) {
                 if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
                 $cache[$song.FullName] = $stamp
                 Log "Skipped duplicate audio: $($song.Name)"
@@ -381,13 +402,16 @@ $scanLoop = {
             $target = Join-Path $config.Destination $song.Name
             if ([IO.File]::Exists($target)) {
                 # An unreadable file with the same name should not block a good import.
-                $targetHash = $null
-                try { $targetHash = Get-AudioFingerprint $config.FFmpeg $target } catch [IO.InvalidDataException] {
-                    $targetHash = $null
+                $sameTrack = $false
+                try {
+                    $sameTrack = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -eq $hash
+                    if (!$sameTrack -and $audioHash) { $sameTrack = (Get-AudioFingerprint $config.FFmpeg $target) -eq $audioHash }
+                } catch [IO.InvalidDataException] {
+                    $sameTrack = $false
                 } catch {
                     if ([IO.File]::Exists($target)) { throw }
                 }
-                if ($targetHash -eq $audioHash) {
+                if ($sameTrack) {
                     [IO.File]::Delete($stage)
                     $cache[$song.FullName] = $stamp
                     Log "Skipped duplicate audio: $($song.Name)"
@@ -395,7 +419,7 @@ $scanLoop = {
                 }
                 $target = Join-Path $config.Destination "$($song.BaseName) ($hash)$($song.Extension)"
             }
-            [IO.File]::WriteAllText($audioReceipt,$hash)
+            if ($audioReceipt) { [IO.File]::WriteAllText($audioReceipt,$hash) }
             [IO.File]::Move($stage,$target)
             $state.LastSong = $song.Name
             Log "Sent to Apple Music: $($song.Name)"
@@ -410,8 +434,7 @@ $scanLoop = {
             $state.Inbox = $config.Inbox
             if (!(Test-Path -LiteralPath $config.Destination -PathType Container)) { throw 'Apple Music folder unavailable' }
             if (!$config.FFmpeg -or ![IO.File]::Exists($config.FFmpeg)) {
-                $config.FFmpeg = (Get-Command ffmpeg.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-                if (!$config.FFmpeg) { throw 'FFmpeg was not found. Open Settings and choose ffmpeg.exe.' }
+                $config.FFmpeg = $null
             }
             $configuration = "$($config.Inbox)|$($config.Destination)|$($config.FFmpeg)"
             if ($scan.Configuration -ne $configuration) {
