@@ -1,9 +1,15 @@
+# Auto Apple Music Uploader
+
+I wanted to save a song on my iPhone and play it in Apple Music without importing every file by hand. I save it to iCloud Drive, and this script copies it into the auto-add folder on my PC.
+
 ## Set it up once
 
 1. Open **iCloud for Windows** and turn on iCloud Drive. Check that **iCloud Drive** appears in File Explorer. Open **Apple Music** on the PC at least once.
 2. On this GitHub page, choose **Code → Download ZIP**. In File Explorer, right-click the ZIP and choose **Extract All**. In the extracted folder, double-click `Setup.cmd`.
 3. In the setup window, check both folders. **Music inbox folder** is where you save songs from your iPhone. Setup can create the suggested `Music Inbox` in iCloud Drive. **Apple Music auto-add folder** is an existing folder named `Automatically Add to Apple Music`. Use **Browse** if either suggestion needs changing. You can find the media folder location under **Apple Music → Settings → Files**. [Apple Music Files settings](https://support.apple.com/guide/music-windows/mus0f5accea/windows)
 4. Leave **Start when I sign in** checked if you want the uploader to run after a restart. Choose **Save and start**. You can leave **FFmpeg (optional)** blank.
+
+To import songs saved while your PC was off, check **Open Apple Music when songs are waiting** too. After you sign in, the uploader picks up files as iCloud Drive makes them available. It opens Apple Music if it finds songs in the auto-add folder and the app is closed. Apple Music can then import the files and sync them to your iPhone.
 
 ## Try one song
 
@@ -31,6 +37,6 @@ To update an existing install, quit from the tray, then run the new `Setup.cmd`.
 
 - **Windows blocks the script:** Right-click the downloaded ZIP, open **Properties**, and select **Unblock** if you see it. Extract it again and run `Setup.cmd`.
 - **The song never reaches your PC:** Check iCloud Drive in File Explorer. Save the audio file directly in the folder you picked. The script skips subfolders.
-- **The file is there, but Apple Music is empty:** Open Apple Music on the PC. Right-click the music note and choose **Open activity log**. "Sent to Apple Music" means the copy reached the auto-add folder. "Skipped duplicate audio" means the uploader found matching audio in the checked folders or had already queued it.
+- **The uploader says Waiting for Apple Music:** The songs are in the auto-add folder. Open Apple Music on the PC or check **Open Apple Music when songs are waiting** in **Settings**. The activity log uses **Sent to Apple Music** for files that reach the auto-add folder. Check **Recently Added** in Apple Music to confirm the import.
 - **The log says a file is unreadable:** Check that the file plays and is unprotected. The uploader skips it and continues with the other songs.
 - **It plays on Windows but the phone is missing it:** Check that Sync Library is on and both devices use the same Apple Music account.

@@ -36,6 +36,7 @@ function Get-SettingsDefaults($previous, $profilePath, $musicPath) {
         Destination = $destination
         FFmpeg = $ffmpeg
         StartAtSignIn = !$previous -or $previous.StartAtSignIn -ne $false
+        OpenAppleMusic = $previous.OpenAppleMusic -eq $true
     }
 }
 
@@ -159,7 +160,7 @@ function Add-PathPicker($layout, $row, $labelText, $accessName, $path, [switch]$
     return $box
 }
 
-function Get-ValidatedSettings($inbox, $destination, $ffmpeg, $defaultInbox, $startAtSignIn) {
+function Get-ValidatedSettings($inbox, $destination, $ffmpeg, $defaultInbox, $startAtSignIn, $openAppleMusic) {
     $inbox = $inbox.Trim().Trim('"')
     $destination = $destination.Trim().Trim('"')
     $ffmpeg = ([string]$ffmpeg).Trim().Trim('"')
@@ -174,13 +175,16 @@ function Get-ValidatedSettings($inbox, $destination, $ffmpeg, $defaultInbox, $st
     if ($inbox.TrimEnd('\') -eq $destination.TrimEnd('\')) { throw 'Choose different folders for your inbox and Apple Music.' }
     if ($createInbox) { [void][IO.Directory]::CreateDirectory($inbox) }
     $ffmpegPath = if ($ffmpeg) { (Get-Item -LiteralPath $ffmpeg).FullName } else { '' }
-    return @{Inbox=$inbox; Destination=$destination; FFmpeg=$ffmpegPath; StartAtSignIn=$startAtSignIn}
+    return @{
+        Inbox=$inbox; Destination=$destination; FFmpeg=$ffmpegPath
+        StartAtSignIn=$startAtSignIn; OpenAppleMusic=$openAppleMusic
+    }
 }
 
 function Show-SettingsWindow($owner) {
     $previous = if ([IO.File]::Exists($configPath)) { Import-Clixml -LiteralPath $configPath }
     $defaults = Get-SettingsDefaults $previous $env:USERPROFILE ([Environment]::GetFolderPath('MyMusic'))
-    $form = New-AppWindow "$appName - Settings" 620 365
+    $form = New-AppWindow "$appName - Settings" 620 390
     try {
         $layout = New-WindowLayout $form
         $inboxBox = Add-PathPicker $layout 0 '&Music inbox folder' 'music inbox folder' $defaults.Inbox
@@ -202,21 +206,28 @@ function Show-SettingsWindow($owner) {
         $start.TabIndex = 27
         Add-WideControl $layout $start 9
 
+        $openMusic = [Windows.Forms.CheckBox]::new()
+        $openMusic.Text = '&Open Apple Music when songs are waiting'
+        $openMusic.AutoSize = $true
+        $openMusic.Checked = $defaults.OpenAppleMusic
+        $openMusic.TabIndex = 28
+        Add-WideControl $layout $openMusic 10
+
         $actions = [Windows.Forms.FlowLayoutPanel]::new()
         $actions.AutoSize = $true
-        $actions.TabIndex = 28
+        $actions.TabIndex = 29
         $saveText = if ($owner) { '&Save settings' } else { '&Save and start' }
         $save = New-AppButton $saveText
         $cancel = New-AppButton 'Cancel'
         $cancel.DialogResult = 'Cancel'
         $actions.Controls.Add($save)
         $actions.Controls.Add($cancel)
-        Add-WideControl $layout $actions 10
+        Add-WideControl $layout $actions 11
         $form.AcceptButton = $save
         $form.CancelButton = $cancel
         $save.add_Click({
             try {
-                $settings = Get-ValidatedSettings $inboxBox.Text $destinationBox.Text $ffmpegBox.Text $defaults.CreateInbox $start.Checked
+                $settings = Get-ValidatedSettings $inboxBox.Text $destinationBox.Text $ffmpegBox.Text $defaults.CreateInbox $start.Checked $openMusic.Checked
                 Save-Settings $settings ([Environment]::GetFolderPath('Startup')) ([Environment]::GetFolderPath('Programs'))
                 $form.DialogResult = 'OK'
             } catch {
@@ -269,10 +280,36 @@ $scanLoop = {
     if ([IO.File]::Exists($indexPath)) {
         try { $audioIndex = Import-Clixml -LiteralPath $indexPath } catch { Log 'Rebuilding the audio index.' }
     }
-    $scan = @{ Library = $null; IndexChanged = $false; Configuration = $null }
+    $scan = @{ Library = $null; IndexChanged = $false; Configuration = $null; LastOpenRequest = $null }
 
     function Get-FileStamp($file) {
         return "$($file.Length)/$($file.LastWriteTimeUtc.Ticks)/$($file.CreationTimeUtc.Ticks)"
+    }
+
+    function Get-QueuedSongCount($config) {
+        if (!$config.Destination -or ![IO.Directory]::Exists($config.Destination)) { return 0 }
+        $queued = @(Get-ChildItem -LiteralPath $config.Destination -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in $audioExtensions })
+        if (!$queued.Count -or !$config.OpenAppleMusic) { $scan.LastOpenRequest = $null }
+        if (!$queued.Count -or !$config.OpenAppleMusic -or $Once -or $state.Stop) { return $queued.Count }
+
+        $batch = ($queued | Sort-Object FullName | ForEach-Object { "$($_.FullName)|$(Get-FileStamp $_)" }) -join [Environment]::NewLine
+        if ($batch -ne $scan.LastOpenRequest) {
+            $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+            $running = Get-Process -Name AppleMusic,AppleMusicWin -ErrorAction SilentlyContinue |
+                Where-Object { $_.SessionId -eq $session } | Select-Object -First 1
+            if (!$running) {
+                # Do not keep reopening Apple Music for the same files if they remain queued.
+                $scan.LastOpenRequest = $batch
+                try {
+                    $appId = 'AppleInc.AppleMusicWin_nzyj5cx40ttqa!App'
+                    if (!(Get-StartApps | Where-Object AppID -eq $appId)) { throw 'Apple Music was not found in Start.' }
+                    Start-Process -FilePath explorer.exe -ArgumentList ('shell:AppsFolder\' + $appId) -WindowStyle Hidden
+                    Log 'Asked Windows to open Apple Music for queued songs.'
+                } catch { Log "Open Apple Music to finish importing the queued songs. $_" }
+            }
+        }
+        return $queued.Count
     }
 
     function Get-AudioFingerprint($ffmpeg, $path) {
@@ -429,6 +466,7 @@ $scanLoop = {
     do {
         $state.Status = 'Checking for audio files'
         $status = 'Up to date'
+        $config = $null
         try {
             $config = Import-Clixml -LiteralPath $configPath
             $state.Inbox = $config.Inbox
@@ -458,6 +496,8 @@ $scanLoop = {
             $status = 'Check activity log'
             Log "Scan failed: $_"
         }
+        $queuedCount = Get-QueuedSongCount $config
+        if ($queuedCount -and $status -eq 'Up to date') { $status = "Waiting for Apple Music ($queuedCount)" }
         $state.LastCheck = Get-Date -Format 'h:mm:ss tt'
         $state.Status = $status
         if (!$Once -and !$state.Stop) { [void]$state.Wake.WaitOne(60000) }
