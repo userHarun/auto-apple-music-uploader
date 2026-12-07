@@ -1,7 +1,3 @@
-# Auto Apple Music Uploader
-
-I wanted to save a song on my iPhone and play it in Apple Music without importing every file by hand. I save it to iCloud Drive, and this script copies it into the auto-add folder on my PC.
-
 ## Set it up once
 
 1. Open **iCloud for Windows** and turn on iCloud Drive. Check that **iCloud Drive** appears in File Explorer. Open **Apple Music** on the PC at least once.
